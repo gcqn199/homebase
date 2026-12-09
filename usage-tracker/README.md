@@ -51,6 +51,8 @@ It saves the config, turns on the Claude Code status line (exact limit percentag
 
 Tools installed after setup are picked up automatically; set `"auto_discover": false` in the config to turn that off. To stop reading the Claude desktop app's usage, set `"desktop_usage": false` on the Claude account.
 
+The collector writes what it does, and any error, to `~/.ai-usage-tracker/collector.log` (on Windows: `C:\Users\you\.ai-usage-tracker\collector.log`). Check it first if a PC stops showing on the dashboard. A failed cycle is logged and retried a minute later; on Windows the scheduled task also restarts the collector if it ever exits. After updating the code on Windows, run `install\install-windows.ps1` again to restart the collector with the new version.
+
 `node homebase/usage-tracker/collector/collector.mjs status` prints the current numbers in a terminal at any time. The config lives in `~/.ai-usage-tracker/config.json` (on Windows: `C:\Users\you\.ai-usage-tracker\config.json`).
 
 ### 3. Open the dashboard
