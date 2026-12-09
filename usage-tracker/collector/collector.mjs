@@ -37,7 +37,7 @@ function defaultAccounts() {
   add("claude", process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"));
   add("codex", process.env.CODEX_HOME || path.join(os.homedir(), ".codex"));
   add("gemini", path.join(os.homedir(), ".gemini"));
-  if (fs.existsSync(path.join(os.homedir(), ".gemini", "antigravity")))
+  if (antigravityStores(path.join(os.homedir(), ".gemini")).length)
     found.push({ provider: "antigravity", account: "main", dir: path.join(os.homedir(), ".gemini") });
   return found;
 }
@@ -273,10 +273,25 @@ function scanClaudeDesktop(state, acct) {
   if (windows.length) setLimits(state, "claude", acct.account, new Date(+last.t).toISOString(), windows, "reported");
 }
 
-/* ---------- Antigravity IDE ---------- */
+/* ---------- Antigravity ---------- */
 
-/* Each model turn in brain/<id>/.system_generated/logs/transcript.jsonl logs its tokens.
-   input_tokens already excludes the cached part. */
+/* Antigravity keeps one store per product under ~/.gemini: antigravity (the original app and IDE),
+   antigravity-ide, antigravity-cli (agy) and antigravity-insiders. Each conversation logs its steps in
+   <store>/brain/<id>/.system_generated/logs/transcript.jsonl, and newer builds also write
+   transcript_full.jsonl (untruncated) next to it with the same steps. Each model turn logs its tokens;
+   input_tokens already excludes the cached part. Backup stores hold copies and are not read. */
+export function antigravityStores(dir) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {}
+  return entries
+    .filter((e) => e.isDirectory() && /^antigravity(-|$)/i.test(e.name) && !/backup/i.test(e.name))
+    .map((e) => e.name)
+    .sort();
+}
+
+const AG_TRANSCRIPTS = new Set(["transcript.jsonl", "transcript_full.jsonl"]);
 const QUOTA_QUIET_MS = 60 * 60 * 1000; // a quota episode closes after an hour with no new quota error
 
 /* A quota error (HTTP 429 / RESOURCE_EXHAUSTED) anywhere in a transcript line. Other errors don't count. */
@@ -287,32 +302,89 @@ export function isQuotaError(o) {
 
 const lineTime = (c) => (typeof c === "number" ? (c > 1e12 ? c : c * 1000) : c ? new Date(c).getTime() : NaN);
 
+/* Until it knew the newer layouts, the collector read only antigravity/brain/.../transcript.jsonl.
+   Files it reads for the first time (another store, transcript_full.jsonl) can hold conversations it
+   already counted, for example after an update moved or copied them, so they only count turns after
+   the last hour it had counted. Fixed the first time this runs: 0 on a PC with no earlier Antigravity usage. */
+function agCutover(state, account) {
+  state.agCutover ||= {};
+  if (!Number.isFinite(state.agCutover[account])) {
+    let last = 0;
+    for (const k of Object.keys(state.buckets)) {
+      const [p, a, , hour] = k.split("|");
+      if (p === "antigravity" && a === account) last = Math.max(last, new Date(hour).getTime() + HOUR_MS);
+    }
+    state.agCutover[account] = last;
+  }
+  return state.agCutover[account];
+}
+
 function scanAntigravity(state, acct, cutoff) {
   state.quota ||= {};
   const key = `antigravity|${acct.account}`;
   const ep = (state.quota[key] ||= { open: false });
   const wasOpen = ep.open;
-  const files = walk(path.join(acct.dir, "antigravity", "brain"), (p) => path.basename(p) === "transcript.jsonl");
-  for (const file of files) {
-    readNewLines(state, file, cutoff, (o, f) => {
-      if (o.model) f.model = o.model; // some turns omit the model; reuse the last one named in this file
-      const t = Number.isFinite(lineTime(o.created_at)) ? lineTime(o.created_at) : Date.now();
-      if (isQuotaError(o)) {
-        if (!(t >= cutoff)) return;
-        if (!ep.open) Object.assign(ep, { open: true, opened_at: t });
-        if (!(ep.last_error_at >= t)) ep.last_error_at = t;
-        ep.model = o.model || f.model || ep.model;
-        return;
+  const since = Math.max(cutoff, agCutover(state, acct.account));
+  // Group the transcripts by conversation: the compact and the full transcript (and a copy in another
+  // store) hold the same steps, and each step counts once.
+  const convs = new Map();
+  for (const store of acct.stores?.length ? acct.stores : antigravityStores(acct.dir)) {
+    const brain = path.join(acct.dir, store, "brain");
+    for (const file of walk(brain, (p) => AG_TRANSCRIPTS.has(path.basename(p)))) {
+      let mtime;
+      try {
+        mtime = fs.statSync(file).mtimeMs;
+      } catch {
+        continue;
       }
-      if (o.source !== "MODEL" || o.input_tokens == null) return;
-      const step = Number.isFinite(+o.step_index) ? +o.step_index : null;
-      if (step != null && f.lastStep != null && step <= f.lastStep) return; // already counted
-      if (step != null) f.lastStep = step;
-      if (!(t >= cutoff)) return;
-      const d = { input: num(o.input_tokens), cache_read: num(o.cache_read_tokens), output: num(o.output_tokens), messages: 1 };
-      // A successful turn after the last quota error ends the episode.
-      if (ep.open && t > ep.last_error_at && d.input + d.output > 0) ep.open = false;
-      addToBucket(state, "antigravity", acct.account, o.model || f.model, t, d);
+      const id = path.relative(brain, file).split(path.sep)[0];
+      const legacy = store === "antigravity" && path.basename(file) === "transcript.jsonl";
+      (convs.get(id) || convs.set(id, []).get(id)).push({ file, legacy, mtime });
+    }
+  }
+  state.agConv ||= {};
+  const today = Math.floor(Date.now() / DAY_MS);
+  for (const [id, files] of convs) {
+    files.sort((a, b) => b.mtime - a.mtime); // the copy written last goes first
+    // Highest step counted from any copy of this conversation. Kept by conversation, so it survives the
+    // files moving; it starts from the highest step any of its files has passed.
+    const counted = () => {
+      const seed = Math.max(...files.map(({ file }) => state.files[file]?.lastStep ?? -Infinity));
+      return (state.agConv[`${acct.account}|${id}`] ||= { step: Number.isFinite(seed) ? seed : null, day: today });
+    };
+    files.forEach(({ file, legacy }, i) => {
+      const from = legacy ? cutoff : since;
+      readNewLines(state, file, from, (o, f) => {
+        if (o.model) f.model = o.model; // some turns omit the model; reuse the last one named in this file
+        const created = lineTime(o.created_at);
+        if (!legacy && !Number.isFinite(created)) return; // without a time it can't be placed after the cutover
+        const t = Number.isFinite(created) ? created : Date.now();
+        if (isQuotaError(o)) {
+          // An error older than a turn that worked is over (or is a copy of one already handled).
+          if (!(t >= from) || ep.last_ok_at >= t) return;
+          if (!ep.open) Object.assign(ep, { open: true, opened_at: t });
+          if (!(ep.last_error_at >= t)) ep.last_error_at = t;
+          ep.model = o.model || f.model || ep.model;
+          return;
+        }
+        if (o.source !== "MODEL" || o.input_tokens == null) return;
+        const step = Number.isFinite(+o.step_index) ? +o.step_index : null;
+        if (step != null) {
+          const c = counted();
+          if (!(f.lastStep >= step)) f.lastStep = step;
+          if (c.step != null && step <= c.step) return; // already counted, from this file or another copy
+          c.step = step;
+          c.day = Math.max(c.day, Math.floor(t / DAY_MS));
+        } else if (i > 0) return; // a turn without a step number counts from the newest copy only
+        if (!(t >= from)) return;
+        const d = { input: num(o.input_tokens), cache_read: num(o.cache_read_tokens), output: num(o.output_tokens), messages: 1 };
+        if (d.input + d.output > 0) {
+          // A successful turn after the last quota error ends the episode.
+          if (ep.open && t > ep.last_error_at) ep.open = false;
+          if (!(ep.last_ok_at >= t)) ep.last_ok_at = t;
+        }
+        addToBucket(state, "antigravity", acct.account, o.model || f.model, t, d);
+      });
     });
   }
   if (ep.open && Date.now() - ep.last_error_at > QUOTA_QUIET_MS) ep.open = false;
@@ -553,6 +625,7 @@ export function scan(state, cfg, log = () => {}) {
   for (const k of Object.keys(state.buckets)) if (k.split("|")[3] < cutIso) delete state.buckets[k];
   const cutDay = Math.floor(cutoff / DAY_MS);
   for (const id of Object.keys(state.seen)) if (state.seen[id][0] < cutDay) delete state.seen[id];
+  for (const id of Object.keys(state.agConv || {})) if (state.agConv[id].day < cutDay) delete state.agConv[id];
   for (const f of Object.keys(state.files)) if (!fs.existsSync(f)) delete state.files[f];
   state.dirty = state.dirty.filter((k) => state.buckets[k]);
   fireResetHooks(state, cfg, log);
