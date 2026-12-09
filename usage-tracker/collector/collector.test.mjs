@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { scan, push, loadState, summary } from "./collector.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { scan, push, loadState, summary, antigravityStores } from "./collector.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 // Never read the real Claude desktop app file on the machine running the tests.
@@ -277,6 +277,123 @@ test("antigravity quota: non-quota errors are ignored and token counting is unch
   const state2 = loadState("/nonexistent");
   scan(state2, { accounts: [{ provider: "antigravity", account: "main", dir: dir2 }] });
   assert.ok(!quota(state2) || quota(state2).used_pct === 0);
+});
+
+/* ---------- Antigravity stores and transcript_full.jsonl ---------- */
+
+// Lines follow the transcript format (step_index, source, type, status, created_at, model, token counts);
+// the text fields are left out or filled with placeholders.
+const agLogs = (dir, store, id) => path.join(dir, store, "brain", id, ".system_generated", "logs");
+const agStep = (step, minAgo, inp = 100, out = 10) => ({ step_index: step, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE",
+  created_at: ts(minAgo), model: "gemini-4-neon-high", input_tokens: inp, cache_read_tokens: 50, output_tokens: out });
+const agUser = (step, minAgo) => ({ step_index: step, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: ts(minAgo) });
+const agCfg = (dir) => ({ accounts: [{ provider: "antigravity", account: "main", dir }] });
+
+test("antigravity: reads every store and transcript_full.jsonl, counting each step once", () => {
+  const dir = tmp();
+  const ide = agLogs(dir, "antigravity-ide", "c1");
+  write(path.join(ide, "transcript.jsonl"), [agUser(0, 9), agStep(1, 8), agStep(2, 7)]);
+  write(path.join(ide, "transcript_full.jsonl"), [agUser(0, 9), agStep(1, 8), agStep(2, 7), agStep(3, 6)]);
+  write(path.join(agLogs(dir, "antigravity-cli", "c2"), "transcript_full.jsonl"), [agUser(0, 5), agStep(1, 4, 200, 20)]);
+  write(path.join(agLogs(dir, "antigravity-backup", "c1"), "transcript_full.jsonl"), [agStep(1, 8), agStep(2, 7), agStep(3, 6)]); // a copy: not read
+  assert.deepEqual(antigravityStores(dir), ["antigravity-cli", "antigravity-ide"]);
+  const state = loadState("/nonexistent");
+  scan(state, agCfg(dir));
+  assert.deepEqual(totals(state, "antigravity"), { input: 500, output: 50, cache_read: 200, cache_write: 0, messages: 4 });
+  // The compact copy catches up and a new step lands in both copies: each counts once.
+  append(path.join(ide, "transcript.jsonl"), [agStep(3, 6), agStep(4, 1)]);
+  append(path.join(ide, "transcript_full.jsonl"), [agStep(4, 1)]);
+  scan(state, agCfg(dir));
+  scan(state, agCfg(dir));
+  assert.equal(totals(state, "antigravity").messages, 5);
+  // "stores" limits an account to some stores, e.g. to track the CLI as its own account.
+  const cli = loadState("/nonexistent");
+  scan(cli, { accounts: [{ provider: "antigravity", account: "cli", dir, stores: ["antigravity-cli"] }] });
+  assert.deepEqual(totals(cli, "antigravity"), { input: 200, output: 20, cache_read: 50, cache_write: 0, messages: 1 });
+});
+
+test("antigravity: after an update moves or copies conversations, turns counted before are not counted again", () => {
+  const dir = tmp();
+  const old = (id) => path.join(agLogs(dir, "antigravity", id), "transcript.jsonl");
+  // Counted from the original store, 5 and 4 hours ago, by a collector that knew no other layout.
+  write(old("c1"), [agStep(1, 300), agStep(2, 290)]);
+  write(old("c2"), [agStep(1, 240)]);
+  const state = loadState("/nonexistent");
+  scan(state, agCfg(dir));
+  assert.equal(totals(state, "antigravity").messages, 3);
+  delete state.agCutover; // the state an earlier collector version leaves behind
+  delete state.agConv;
+  // The update moves c1 to another store, where the conversation goes on...
+  fs.rmSync(path.join(dir, "antigravity", "brain", "c1"), { recursive: true });
+  write(path.join(agLogs(dir, "antigravity-ide", "c1"), "transcript_full.jsonl"), [agStep(1, 300), agStep(2, 290), agStep(3, 10)]);
+  // ...and starts writing a full transcript next to c2's compact one.
+  write(path.join(agLogs(dir, "antigravity", "c2"), "transcript_full.jsonl"), [agStep(1, 240), agStep(2, 5)]);
+  append(old("c2"), [agStep(2, 5)]);
+  scan(state, agCfg(dir));
+  scan(state, agCfg(dir));
+  assert.equal(totals(state, "antigravity").messages, 5, "only step 3 of c1 and step 2 of c2 are new");
+  // Moved again later: the steps counted are remembered by conversation, not by file.
+  const from = agLogs(dir, "antigravity-ide", "c1");
+  fs.cpSync(from, agLogs(dir, "antigravity-insiders", "c1"), { recursive: true });
+  fs.rmSync(from, { recursive: true });
+  scan(state, agCfg(dir));
+  assert.equal(totals(state, "antigravity").messages, 5);
+});
+
+test("antigravity: lines without a time in a newly read file are not counted", () => {
+  const dir = tmp();
+  const { created_at, ...noTime } = agStep(1, 5);
+  write(path.join(agLogs(dir, "antigravity-ide", "c1"), "transcript_full.jsonl"), [noTime, agStep(2, 4)]);
+  const state = loadState("/nonexistent");
+  scan(state, agCfg(dir));
+  assert.equal(totals(state, "antigravity").messages, 1);
+});
+
+test("antigravity quota: two copies of a transcript don't reopen an episode a later turn closed", async () => {
+  const dir = tmp();
+  const log = path.join(dir, "hook.log");
+  const logs = agLogs(dir, "antigravity-ide", "q");
+  write(path.join(logs, "transcript.jsonl"), [agTurn(1, 30), agError(2, 20), agTurn(3, 10)]);
+  write(path.join(logs, "transcript_full.jsonl"), [agTurn(1, 30), agError(2, 20), agTurn(3, 10)]);
+  const cfg = hookCfg(dir, log);
+  const state = loadState("/nonexistent");
+  scan(state, cfg);
+  assert.ok(!quota(state) || quota(state).used_pct === 0, "closed by the turn after the error");
+  assert.equal(totals(state, "antigravity").messages, 2);
+  append(path.join(logs, "transcript_full.jsonl"), [agError(4, 2)]);
+  scan(state, cfg);
+  append(path.join(logs, "transcript.jsonl"), [agError(4, 2)]);
+  scan(state, cfg);
+  assert.equal(quota(state).used_pct, 100);
+  assert.deepEqual(await hookLines(log), ["quota_error quota gemini-4-neon-high"]);
+});
+
+test("antigravity: setup finds Antigravity when only a newer store exists", () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, ".gemini", "antigravity-ide", "brain"), { recursive: true });
+  const code = `import { loadConfig } from ${JSON.stringify(pathToFileURL(path.join(here, "collector.mjs")).href)};
+    console.log(JSON.stringify(loadConfig(${JSON.stringify(path.join(home, "none.json"))}).accounts));`;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", code], { env: { ...process.env, HOME: home, USERPROFILE: home } }).toString();
+  assert.deepEqual(JSON.parse(out).filter((a) => a.provider === "antigravity"), [{ provider: "antigravity", account: "main", dir: path.join(home, ".gemini") }]);
+});
+
+test("probe-antigravity: shows stores, files and key names, never the text", () => {
+  const home = tmp();
+  const logs = agLogs(path.join(home, ".gemini"), "antigravity-ide", "c1");
+  write(path.join(logs, "transcript_full.jsonl"), [
+    { ...agUser(0, 9), content: "SECRET prompt" },
+    { ...agStep(1, 8), content: "SECRET reply", tool_calls: [{ args: { path: "C:\\SECRET\\file.txt" } }], "C:\\SECRET": 1 },
+    { ...agError(2, 7), message: "SECRET quota text" },
+  ]);
+  const out = execFileSync(process.execPath, [path.join(here, "probe-antigravity.mjs")], {
+    env: { ...process.env, HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData"), LOCALAPPDATA: path.join(home, "Local") },
+  }).toString();
+  assert.match(out, /antigravity-ide: 1 conversations/);
+  assert.match(out, /transcript_full\.jsonl: 1 files, 1 written after/);
+  assert.match(out, /MODEL\/PLANNER_RESPONSE: 1 lines, 1 with token counts/);
+  assert.match(out, /input_tokens:number cache_read_tokens:number output_tokens:number/);
+  assert.match(out, /quota-error lines \(429 \/ RESOURCE_EXHAUSTED\): 1/);
+  assert.doesNotMatch(out, /SECRET/);
 });
 
 /* ---------- staying up ---------- */

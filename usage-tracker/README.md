@@ -20,7 +20,7 @@ It lives in this folder and does not touch the Homebase app. Read `STRATEGY.md` 
 | Claude Code | automatic | automatic and exact, once the status line hook is on (step 4) |
 | Codex CLI | automatic | automatic and exact (Codex writes it to its logs) |
 | Gemini CLI | automatic | estimated, only if you set `requests_per_day` for the account |
-| Antigravity IDE | automatic (from its transcript logs) | no percentage; a "Quota" warning while requests fail with quota errors (HTTP 429 / RESOURCE_EXHAUSTED), if the transcript logs them |
+| Antigravity (app, IDE and `agy` CLI) | automatic (from its transcript logs) | no percentage; a "Quota" warning while requests fail with quota errors (HTTP 429 / RESOURCE_EXHAUSTED), if the transcript logs them |
 | Claude desktop app | not counted | automatic: the app's own 5-hour and weekly percentages, without reset times (Claude Code's status line adds those) |
 | Chat apps (claude.ai, ChatGPT, Gemini in a browser or phone app) | not available | manual: the providers publish no usage data for these, so you tap **Update** on the dashboard when the app shows your usage or a limit message |
 | Pay-per-token API keys | not built yet | not built yet |
@@ -50,6 +50,8 @@ node homebase/usage-tracker/collector/collector.mjs setup
 It saves the config, turns on the Claude Code status line (exact limit percentages), installs the collector to start at every login (a systemd user service on Debian, a scheduled task on Windows), and does a first upload to prove the connection works. Running it again is safe and keeps your earlier answers.
 
 Tools installed after setup are picked up automatically; set `"auto_discover": false` in the config to turn that off. To stop reading the Claude desktop app's usage, set `"desktop_usage": false` on the Claude account.
+
+Antigravity keeps a folder per product in `~/.gemini`: `antigravity`, `antigravity-ide`, `antigravity-cli` and `antigravity-insiders`. The collector reads all of them (not backups), from both `transcript.jsonl` and the newer `transcript_full.jsonl`, and counts each step once. To read only some of them, or to track one as its own account, list them in `"stores"`, e.g. `{ "provider": "antigravity", "account": "cli", "dir": "~/.gemini", "stores": ["antigravity-cli"] }`. If Antigravity usage stops showing after an update, `node homebase/usage-tracker/collector/probe-antigravity.mjs` shows where Antigravity writes now and the shape of its logs (paths, times, key names; no conversation text).
 
 The collector writes what it does, and any error, to `~/.ai-usage-tracker/collector.log` (on Windows: `C:\Users\you\.ai-usage-tracker\collector.log`). Check it first if a PC stops showing on the dashboard. A failed cycle is logged and retried a minute later; on Windows the scheduled task also restarts the collector if it ever exits. After updating the code on Windows, run `install\install-windows.ps1` again to restart the collector with the new version.
 
