@@ -58,7 +58,7 @@ button.quiet { border-color: transparent; background: none; color: var(--text-2)
 .meter-top .fig { font-variant-numeric: tabular-nums; font-weight: 600; }
 .bar { position: relative; height: 8px; border-radius: 4px; background: var(--track); margin: 6px 0; }
 .bar i { position: absolute; inset: 0 auto 0 0; border-radius: 4px; background: var(--accent); min-width: 2px; }
-.bar i.warn { background: var(--warning); } .bar i.crit { background: var(--critical); }
+.bar i.old { background: var(--text-3); } .bar i.warn { background: var(--warning); } .bar i.crit { background: var(--critical); }
 .bar u { position: absolute; top: -3px; bottom: -3px; width: 2px; background: var(--text); border-radius: 1px; box-shadow: 0 0 0 2px var(--surface); }
 .meter-note { font-size: 13px; color: var(--text-2); display: flex; gap: 6px; }
 .empty { color: var(--text-3); font-size: 13px; }
@@ -228,7 +228,11 @@ function buildAccounts() {
     }
   }
   const list = [...map.values()];
-  for (const a of list) a.windows = a.windows.map((w) => judge(w, now));
+  for (const a of list) {
+    const age = a.observed ? now - new Date(a.observed).getTime() : 0;
+    // A reading with no reset time is only meaningful within its own window; older ones are stale.
+    a.windows = a.windows.map((w) => judge(!w.resets_at && w.key !== "quota" && age > (w.window_minutes || 300) * 60000 ? { ...w, stale: age } : w, now));
+  }
   return list.sort((x, y) => (x.provider + x.account).localeCompare(y.provider + y.account));
 }
 const windowName = (min) => ({ 180: "3-hour", 300: "5-hour", 1440: "Daily", 10080: "Weekly", 43200: "Monthly" })[min] || "Limit";
@@ -237,6 +241,7 @@ const windowName = (min) => ({ 180: "3-hour", 300: "5-hour", 1440: "Daily", 1008
 function judge(w, now) {
   if (!w.resets_at) { // reading with no known reset time (Claude desktop app)
     const used = Math.max(0, Math.min(100, w.used_pct)), o = { ...w, used, elapsed: null, left: Infinity, noReset: true };
+    if (w.stale) return { ...o, tone: "old", icon: "…", note: `Old reading from ${dur(w.stale)} ago, so it may be wrong now. The PC that reports it may be off.` };
     if (w.key === "quota") // Antigravity quota errors (HTTP 429), not a usage percentage
       return used >= 100
         ? { ...o, tone: "crit", icon: "✕", note: `Quota exhausted (429)${w.model ? " on " + w.model : ""}${w.since ? ", since " + new Date(w.since).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) : ""}. Switch accounts or wait.` }
@@ -304,7 +309,7 @@ function render() {
     if (!a.windows.length) h += `<div class="empty">${a.manual ? "No reading yet. Tap Update when the app shows your usage or a limit message." : "No limit reading. Token counts only."}</div>`;
     for (const w of a.windows) {
       h += `<div class="meter"><div class="meter-top"><span>${esc(w.label)}</span><span class="fig">${w.key === "quota" ? (w.used >= 100 ? "Exhausted" : "OK") : w.done ? "0%" : Math.round(w.used) + "% used"}${w.done || w.noReset ? "" : ` · resets in ${dur(w.left)}`}</span></div>
-        <div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(w.used)}" aria-label="${esc(w.label)} used"><i class="${w.tone === "crit" ? "crit" : w.tone === "warn" ? "warn" : ""}" style="width:${w.used}%"></i>${w.done || w.noReset ? "" : `<u style="left:calc(${w.elapsed}% - 1px)" title="Time elapsed in this window"></u>`}</div>
+        <div class="bar" role="meter" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${Math.round(w.used)}" aria-label="${esc(w.label)} used"><i class="${w.tone === "crit" ? "crit" : w.tone === "warn" ? "warn" : w.tone === "old" ? "old" : ""}" style="width:${w.used}%"></i>${w.done || w.noReset ? "" : `<u style="left:calc(${w.elapsed}% - 1px)" title="Time elapsed in this window"></u>`}</div>
         <div class="meter-note"><span aria-hidden="true">${w.icon}</span><span>${esc(w.note)}</span></div></div>`;
     }
     h += `</div>`;
