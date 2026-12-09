@@ -85,11 +85,42 @@ export function loadState(file) {
   return s;
 }
 
-function saveState(file, s) {
+/* On Windows, antivirus, search indexing and sync tools briefly lock files, so a write or
+   rename can fail with EPERM/EBUSY/EACCES. Retry those a few times before giving up. */
+export async function retryOnLock(fn, tries = 8, delayMs = 100) {
+  for (let i = 0; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      if (i >= tries - 1 || !["EPERM", "EBUSY", "EACCES"].includes(e?.code)) throw e;
+      await new Promise((r) => setTimeout(r, delayMs * (i + 1)));
+    }
+  }
+}
+
+export async function saveState(file, s) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(s));
-  fs.renameSync(tmp, file);
+  const data = JSON.stringify(s);
+  await retryOnLock(() => {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, file);
+  });
+}
+
+/* Logs to the console and to collector.log (kept under about 1 MB; the previous file is kept as collector.log.1). */
+export function makeLogger(file, maxBytes = 1 << 20) {
+  return (m) => {
+    const line = `${new Date().toISOString().slice(0, 19)}Z ${m}`;
+    console.log(line);
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      try {
+        if (fs.statSync(file).size > maxBytes) fs.renameSync(file, file + ".1");
+      } catch {}
+      fs.appendFileSync(file, line + "\n");
+    } catch {} // logging must never stop the collector
+  };
 }
 
 /* ---------- helpers ---------- */
@@ -697,7 +728,7 @@ async function setup(cfgFile, stateFile, log) {
   } catch (e) {
     console.log(`[4/4] Upload failed: ${e.message}\n      Check the URL and key, and that supabase.sql has been run in that project. Then run setup again.\n`);
   }
-  saveState(stateFile, state);
+  await saveState(stateFile, state);
   console.log(summary(state, full));
 }
 
@@ -709,7 +740,7 @@ async function main() {
   const cfgFlag = args.indexOf("--config");
   const cfgFile = cfgFlag >= 0 ? args[cfgFlag + 1] : path.join(homeDir(), "config.json");
   const stateFile = path.join(homeDir(), "state.json");
-  const log = (m) => console.log(`${new Date().toISOString().slice(0, 19)}Z ${m}`);
+  const log = makeLogger(path.join(homeDir(), "collector.log"));
 
   if (cmd === "setup") return setup(cfgFile, stateFile, log);
   if (cmd === "init") {
@@ -732,7 +763,7 @@ async function main() {
 
   if (cmd === "status") {
     scan(state, cfg, log);
-    saveState(stateFile, state);
+    await saveState(stateFile, state);
     return console.log(summary(state, cfg));
   }
 
@@ -743,7 +774,7 @@ async function main() {
     } catch (e) {
       log(`push failed (will retry): ${e.message}`);
     }
-    saveState(stateFile, state);
+    await saveState(stateFile, state);
   };
 
   if (cmd === "once") {
@@ -751,16 +782,33 @@ async function main() {
     return console.log(summary(state, cfg));
   }
   if (cmd !== "watch") return console.log("Commands: setup | init | watch (default) | once | status");
-  log(`watching ${cfg.accounts.map((a) => `${a.provider}/${a.account}`).join(", ") || "nothing (no accounts found)"} as "${cfg.machine}"`);
+  // Record anything that would stop the process, so the cause can be found in collector.log.
+  process.on("uncaughtException", (e) => {
+    log(`stopped by an error: ${e?.stack || e}`);
+    process.exit(1);
+  });
+  process.on("unhandledRejection", (e) => {
+    log(`stopped by an error: ${e?.stack || e}`);
+    process.exit(1);
+  });
+  log(`watching ${cfg.accounts.map((a) => `${a.provider}/${a.account}`).join(", ") || "nothing (no accounts found)"} as "${cfg.machine}" (pid ${process.pid}, node ${process.version})`);
   for (;;) {
-    await cycle();
+    // One failed cycle (a locked file, a network hiccup, a bad log line) must not stop the collector.
+    try {
+      await cycle();
+    } catch (e) {
+      log(`cycle failed, will retry: ${e?.stack || e}`);
+    }
     await new Promise((r) => setTimeout(r, cfg.interval_seconds * 1000));
   }
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] || "").href) {
   main().catch((e) => {
-    console.error(e.message);
+    console.error(e?.message || e);
+    try {
+      fs.appendFileSync(path.join(homeDir(), "collector.log"), `${new Date().toISOString().slice(0, 19)}Z stopped by an error: ${e?.stack || e}\n`);
+    } catch {}
     process.exit(1);
   });
 }

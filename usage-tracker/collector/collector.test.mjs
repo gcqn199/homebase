@@ -278,3 +278,56 @@ test("antigravity quota: non-quota errors are ignored and token counting is unch
   scan(state2, { accounts: [{ provider: "antigravity", account: "main", dir: dir2 }] });
   assert.ok(!quota(state2) || quota(state2).used_pct === 0);
 });
+
+/* ---------- staying up ---------- */
+
+test("retryOnLock: retries locked-file errors, gives up on others", async () => {
+  const { retryOnLock } = await import("./collector.mjs");
+  let n = 0;
+  const locked = () => {
+    if (++n < 3) throw Object.assign(new Error("locked"), { code: "EPERM" });
+    return "ok";
+  };
+  assert.equal(await retryOnLock(locked, 8, 1), "ok");
+  assert.equal(n, 3);
+  let m = 0;
+  await assert.rejects(retryOnLock(() => { m++; throw Object.assign(new Error("missing"), { code: "ENOENT" }); }, 8, 1), /missing/);
+  assert.equal(m, 1);
+  let k = 0;
+  await assert.rejects(retryOnLock(() => { k++; throw Object.assign(new Error("busy"), { code: "EBUSY" }); }, 4, 1), /busy/);
+  assert.equal(k, 4);
+});
+
+test("makeLogger: appends to the log file and rolls it over when large", async () => {
+  const { makeLogger } = await import("./collector.mjs");
+  const dir = tmp();
+  const file = path.join(dir, "collector.log");
+  const log = makeLogger(file, 200);
+  const orig = console.log;
+  console.log = () => {};
+  try {
+    for (let i = 0; i < 10; i++) log(`line ${i} ${"x".repeat(30)}`);
+  } finally {
+    console.log = orig;
+  }
+  assert.ok(fs.existsSync(file + ".1"), "old log kept as collector.log.1");
+  assert.ok(fs.statSync(file).size <= 260);
+  assert.match(fs.readFileSync(file, "utf8"), /line 9/);
+});
+
+test("watch: a failing cycle is logged and the collector keeps running", async () => {
+  const home = tmp();
+  fs.writeFileSync(path.join(home, "config.json"), JSON.stringify({
+    machine: "t", supabase_url: "http://127.0.0.1:9", supabase_key: "k", interval_seconds: 1, accounts: [{ provider: "claude", account: "main", dir: tmp() }],
+  }));
+  fs.mkdirSync(path.join(home, "state.json")); // a directory where the state file should be: every save fails
+  const { spawn } = await import("node:child_process");
+  const child = spawn(process.execPath, [path.join(here, "collector.mjs")], { env: { ...process.env, AIUT_HOME: home }, stdio: "ignore" });
+  await new Promise((r) => setTimeout(r, 3500));
+  const alive = child.exitCode === null;
+  child.kill();
+  const logText = fs.readFileSync(path.join(home, "collector.log"), "utf8");
+  assert.ok(alive, "collector still running");
+  assert.match(logText, /watching claude\/main/);
+  assert.ok((logText.match(/cycle failed, will retry/g) || []).length >= 2, logText);
+});
