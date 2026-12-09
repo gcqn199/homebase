@@ -97,7 +97,7 @@ def build(buckets, state, now, midnight=None):
     for r in state:
         d = r.get("data") or {}
         if r["key"].startswith("limits:"):
-            limits[(d["provider"], d["account"])] = (d.get("source", ""), d.get("windows", []))
+            limits[(d["provider"], d["account"])] = (d.get("source", ""), d.get("windows", []), d.get("observed_at"))
         if r["key"].startswith("machine:") and d.get("at"):
             quiet = now - datetime.fromisoformat(d["at"].replace("Z", "+00:00"))
             if quiet > timedelta(hours=2):
@@ -117,12 +117,17 @@ def build(buckets, state, now, midnight=None):
 
     limit_rows, tips = [], list(stale)
     for key in sorted(limits):
-        source, windows = limits[key]
+        source, windows, *rest = limits[key]
+        observed = rest[0] if rest and rest[0] else None
+        age = now - datetime.fromisoformat(observed.replace("Z", "+00:00")) if observed else timedelta(0)
         for w in windows:
             if w.get("key") == "quota":
                 if w["used_pct"] >= 100:
                     limit_rows.append((name(*key), "Quota", "exhausted (429)", "until a request succeeds", source))
                     tips.append(f"{name(*key)} is hitting quota errors (429){' on ' + w['model'] if w.get('model') else ''}. Use another account until it recovers.")
+                continue
+            if not w.get("resets_at") and age > timedelta(minutes=w.get("window_minutes") or 300):
+                limit_rows.append((name(*key), w["label"], f"{w['used_pct']:.0f}% used", f"old reading from {dur(age)} ago", source))
                 continue
             if not w.get("resets_at"):
                 limit_rows.append((name(*key), w["label"], f"{w['used_pct']:.0f}% used", "reset time unknown", source))
